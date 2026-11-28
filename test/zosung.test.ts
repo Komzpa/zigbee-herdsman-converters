@@ -1,4 +1,5 @@
-import {beforeEach, expect, it, vi} from "vitest";
+import {beforeEach, describe, expect, it, vi} from "vitest";
+import {logger} from "../src/lib/logger";
 import * as store from "../src/lib/store";
 import type {Zh} from "../src/lib/types";
 import {fzZosung, tzZosung} from "../src/lib/zosung";
@@ -16,6 +17,7 @@ const complete = async (ep: Zh.Endpoint, seq: number) => {
 const lastCode00Seq = (ep: Zh.Endpoint) => vi.mocked(ep.command).mock.lastCall?.[2].seq;
 
 beforeEach(() => {
+    vi.restoreAllMocks();
     store.clear();
     vi.useFakeTimers();
 });
@@ -157,4 +159,107 @@ it("sends the study command that matches a learn start and stop", async () => {
         {data: Buffer.from(JSON.stringify({study: 1}))},
         expect.anything(),
     );
+});
+
+const code00 = (ep: Zh.Endpoint, seq: number, length: number) =>
+    fzZosung.zosung_send_ir_code_00.convert({} as never, {endpoint: ep, data: {seq, length}} as never, vi.fn(), {}, {} as never);
+const code03 = (ep: Zh.Endpoint, seq: number, position: number, msgpart: number[]) =>
+    fzZosung.zosung_send_ir_code_03.convert(
+        {} as never,
+        {endpoint: ep, data: {seq, position, msgpart: Buffer.from(msgpart), msgpartcrc: msgpart.reduce((a, b) => a + b, 0) % 0x100}} as never,
+        vi.fn(),
+        {},
+        {} as never,
+    );
+const code05 = (ep: Zh.Endpoint, seq: number) =>
+    fzZosung.zosung_send_ir_code_05.convert({} as never, {endpoint: ep, data: {seq}} as never, vi.fn(), {}, {} as never);
+
+it("assembles a learned code when the device echoes only the low 8 bits of a sequence above 255", async () => {
+    const ep = endpoint("ZG-IR01");
+    await code00(ep, 1853, 4);
+    await code03(ep, 1853 & 0xff, 0, [1, 2, 3, 4]);
+    expect(vi.mocked(ep.command).mock.lastCall?.[1]).toBe("zosungSendIRCode04");
+    expect(vi.mocked(ep.command).mock.lastCall?.[2].seq).toBe(61);
+    await expect(code05(ep, 1853 & 0xff)).resolves.toMatchObject({learned_ir_code: Buffer.from([1, 2, 3, 4]).toString("base64")});
+    expect(store.getValue(ep, "irMessageInfo")).toBeUndefined();
+});
+
+it("keeps exact matching for other models", async () => {
+    const ep = endpoint("TS1201");
+    await code00(ep, 0x101, 4);
+    await expect(code03(ep, 0x01, 0, [1, 2, 3, 4])).rejects.toThrow("Unexpected sequence");
+    await expect(code05(ep, 0x01)).rejects.toThrow("Unexpected sequence");
+});
+
+it("does not let a leftover send-side Code04 clear a learn buffer", async () => {
+    const ep = endpoint("ZG-IR01");
+    await code00(ep, 0x100, 4);
+    await expect(receive("04", ep, 0)).rejects.toThrow("Unexpected sequence");
+    expect(store.getValue(ep, "irMessageInfo").seq).toBe(0x100);
+});
+
+it("ignores a truncated-seq Code05 before all parts were received", async () => {
+    const ep = endpoint("ZG-IR01");
+    await code00(ep, 0x200, 4);
+    await expect(code05(ep, 0)).resolves.toBeUndefined();
+    expect(store.getValue(ep, "irMessageInfo").seq).toBe(0x200);
+    await code03(ep, 0, 0, [1, 2, 3, 4]);
+    await expect(code05(ep, 0)).resolves.toMatchObject({learned_ir_code: Buffer.from([1, 2, 3, 4]).toString("base64")});
+});
+
+it("rejects a sequence whose low byte differs", async () => {
+    const ep = endpoint("ZG-IR01");
+    await code00(ep, 1853, 4);
+    await expect(code03(ep, 62, 0, [1, 2, 3, 4])).rejects.toThrow("Unexpected sequence");
+    await expect(code03(ep, 0x1000 | 61, 0, [1, 2, 3, 4])).rejects.toThrow("Unexpected sequence");
+    await expect(code05(ep, 0)).rejects.toThrow("Unexpected sequence");
+});
+
+it("keeps exact sequence matching for transfers started by us", async () => {
+    const ep = endpoint();
+    store.putValue(ep, "seq", 0x100);
+    const sending = send(ep);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lastCode00Seq(ep)).toBe(0x101);
+    await receive("02", ep, 0x101);
+    await expect(receive("04", ep, 0x01)).rejects.toThrow("Unexpected sequence");
+    expect(store.getValue(ep, "irMessageInfo").seq).toBe(0x101);
+    await receive("04", ep, 0x101);
+    await sending;
+});
+
+describe("duplicate parts", () => {
+    const learnTwoParts = async () => {
+        const ep = endpoint("ZG-IR01");
+        await code00(ep, 5, 6);
+        await code03(ep, 5, 0, [1, 2, 3, 4]);
+        vi.mocked(ep.command).mockClear();
+        return ep;
+    };
+
+    it("ignores an identical part inside the received prefix at debug level", async () => {
+        const ep = await learnTwoParts();
+        const error = vi.spyOn(logger, "error");
+        const debug = vi.spyOn(logger, "debug");
+        await code03(ep, 5, 0, [1, 2, 3, 4]);
+        await code03(ep, 5, 2, [3, 4]);
+        expect(ep.command).not.toHaveBeenCalled();
+        expect(store.getValue(ep, "irMessageInfo").data.position).toBe(4);
+        expect(error).not.toHaveBeenCalled();
+        expect(debug).toHaveBeenCalledWith(expect.stringContaining("Ignoring already received IR code part"), expect.anything());
+        await code03(ep, 5, 4, [5, 6]);
+        await expect(code05(ep, 5)).resolves.toMatchObject({learned_ir_code: Buffer.from([1, 2, 3, 4, 5, 6]).toString("base64")});
+    });
+
+    it.each([
+        ["differing bytes", 0, [1, 2, 9, 4]],
+        ["partial overlap", 2, [3, 4, 5, 6]],
+    ])("logs an error for %s", async (_name, position, part) => {
+        const ep = await learnTwoParts();
+        const error = vi.spyOn(logger, "error");
+        await code03(ep, 5, position, part);
+        expect(ep.command).not.toHaveBeenCalled();
+        expect(store.getValue(ep, "irMessageInfo").data.position).toBe(4);
+        expect(error).toHaveBeenCalledWith(expect.stringContaining("Unexpected IR code position"), expect.anything());
+    });
 });

@@ -241,12 +241,23 @@ function runQueued(task: () => Promise<void>) {
     return running;
 }
 
-function messagesGet(entity: Zh.Endpoint | Zh.Group, seq: number) {
-    const info = globalStore.getValue(entity, "irMessageInfo");
+// The sequence is UINT16, but HOBEIAN ZG-IR01 echoes only its low 8 bits in some messages of a learn transfer it started.
+// Only the learning handlers allow that; sending and every other model keep exact matching.
+// Whether HS-IR01 (same definition) shares the firmware is unknown, so it is not included.
+function acceptsLowByteSeq(endpoint: Zh.Endpoint) {
+    return endpoint.getDevice().modelID === "ZG-IR01";
+}
+
+function checkSeq(info: {seq: number} | undefined, seq: number, lowByte: boolean) {
     const expected = info?.seq || 0;
-    if (expected !== seq) {
+    if (expected !== seq && !(lowByte && seq <= 0xff && seq === (expected & 0xff))) {
         throw new Error(`Unexpected sequence value (expected: ${expected} current: ${seq}).`);
     }
+}
+
+function messagesGet(entity: Zh.Endpoint | Zh.Group, seq: number, lowByte = false) {
+    const info = globalStore.getValue(entity, "irMessageInfo");
+    checkSeq(info, seq, lowByte);
     if (info) {
         return info.data;
     }
@@ -257,12 +268,9 @@ function messagesSet(entity: Zh.Endpoint | Zh.Group, seq: number, data: unknown)
     globalStore.putValue(entity, "irMessageInfo", {seq: seq, data: data});
 }
 
-function messagesClear(entity: Zh.Endpoint | Zh.Group, seq: number) {
+function messagesClear(entity: Zh.Endpoint | Zh.Group, seq: number, lowByte = false) {
     const info = globalStore.getValue(entity, "irMessageInfo");
-    const expected = info?.seq || 0;
-    if (expected !== seq) {
-        throw new Error(`Unexpected sequence value (expected: ${expected} current: ${seq}).`);
-    }
+    checkSeq(info, seq, lowByte);
     globalStore.clearValue(entity, "irMessageInfo");
 }
 
@@ -609,7 +617,7 @@ export const fzZosung = {
         convert: async (model, msg, publish, options, meta) => {
             logger.debug(`"IR-Message-Code03" received (msg:${JSON.stringify(msg.data)})`, NS);
             const seq = msg.data.seq;
-            const rcv = messagesGet(msg.endpoint, seq);
+            const rcv = messagesGet(msg.endpoint, seq, acceptsLowByteSeq(msg.endpoint));
             if (rcv) {
                 if (rcv.position === msg.data.position) {
                     const rcvMsgPart = msg.data.msgpart;
@@ -645,6 +653,12 @@ export const fzZosung = {
                     } else {
                         logger.error(`Invalid msg part CRC: ${sum} expecting: ${expectedPartCrc}.`, NS);
                     }
+                } else if (
+                    msg.data.position + msg.data.msgpart.length <= rcv.position &&
+                    rcv.buf.subarray(msg.data.position, msg.data.position + msg.data.msgpart.length).equals(msg.data.msgpart)
+                ) {
+                    // Duplicate or retransmitted part identical to what is already stored, the transfer continues unaffected
+                    logger.debug(`Ignoring already received IR code part: ${JSON.stringify(msg.data)}, expecting: ${rcv.position}.`, NS);
                 } else {
                     logger.error(`Unexpected IR code position: ${JSON.stringify(msg.data)}, expecting: ${rcv.position}.`, NS);
                 }
@@ -657,12 +671,14 @@ export const fzZosung = {
         convert: async (model, msg, publish, options, meta) => {
             logger.debug(`"IR-Message-Code05" received (msg:${JSON.stringify(msg.data)})`, NS);
             const seq = msg.data.seq;
-            const rcv = messagesGet(msg.endpoint, seq);
-            if (rcv) {
+            const lowByte = acceptsLowByteSeq(msg.endpoint);
+            const rcv = messagesGet(msg.endpoint, seq, lowByte);
+            // Ignore a Code05 that arrives before all parts were received
+            if (rcv && rcv.position === rcv.buf.length) {
                 const learnedIRCode = rcv.buf.toString("base64");
                 const learnedTimings = decodeTuyaTimings(rcv.buf);
                 logger.debug(`Received: ${learnedIRCode}`, NS);
-                messagesClear(msg.endpoint, seq);
+                messagesClear(msg.endpoint, seq, lowByte);
                 await msg.endpoint.command<"zosungIRControl", "zosungControlIRCommand00", ZosungIrControl>(
                     "zosungIRControl",
                     "zosungControlIRCommand00",
